@@ -1,0 +1,146 @@
+name: CarePulse Backend CI/CD (EC2 / ASG)
+
+on:
+  push:
+    branches:
+      - master
+    paths:
+      - 'Cloude/carepulse/backend/**'
+      - 'Cloude/carepulse/deployment/**'
+      - 'backend/**'
+      - 'deployment/**'
+      - '.github/workflows/backend.yml'
+  workflow_dispatch:
+
+permissions:
+  id-token: write
+  contents: read
+
+env:
+  AWS_REGION: ap-south-1
+
+jobs:
+  test_and_validate:
+    name: Test & Validate Flask Backend
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ${{ hashFiles('backend/requirements.txt') != '' && 'backend' || 'Cloude/carepulse/backend' }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+          cache-dependency-path: |
+            backend/requirements.txt
+            Cloude/carepulse/backend/requirements.txt
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Run automated backend tests
+        env:
+          FLASK_ENV: testing
+          SECRET_KEY: ci-test-secret-key
+          JWT_SECRET_KEY: ci-test-jwt-secret-key
+        run: pytest -v
+
+      - name: Validate production Flask & Gunicorn configuration
+        env:
+          FLASK_ENV: production
+          SECRET_KEY: ci-validation-secret-key-not-used-in-prod
+          JWT_SECRET_KEY: ci-validation-jwt-key-not-used-in-prod
+          DB_HOST: validation-db.internal
+          DB_USER: validation_user
+          DB_PASSWORD: validation_password
+          DB_NAME: hospital_db
+          FRONTEND_URL: http://carepulse-hospital-frontend-2026.s3-website.ap-south-1.amazonaws.com
+        run: |
+          python -c "from app import create_app; app = create_app(); assert app is not None"
+          gunicorn --check-config --config gunicorn.conf.py run:app
+
+  deploy:
+    name: Deploy Backend to EC2 / ASG via AWS OIDC
+    needs: test_and_validate
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials via GitHub OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Deploy via AWS CodeDeploy (if configured)
+        if: ${{ secrets.CODEDEPLOY_APP_NAME != '' && secrets.CODEDEPLOY_DEPLOYMENT_GROUP != '' }}
+        run: |
+          SRC_DIR=$([ -d "backend" ] && echo "." || echo "Cloude/carepulse")
+          DEPLOY_ID=$(aws deploy create-deployment \
+            --application-name "${{ secrets.CODEDEPLOY_APP_NAME }}" \
+            --deployment-group-name "${{ secrets.CODEDEPLOY_DEPLOYMENT_GROUP }}" \
+            --github-location repository="${GITHUB_REPOSITORY}",commitId="${GITHUB_SHA}" \
+            --query 'deploymentId' --output text)
+          echo "Triggered CodeDeploy deployment: ${DEPLOY_ID}"
+          aws deploy wait deployment-successful --deployment-id "${DEPLOY_ID}"
+
+      - name: Deploy via AWS Systems Manager (SSM) to tagged EC2/ASG instances
+        if: ${{ secrets.CODEDEPLOY_APP_NAME == '' }}
+        run: |
+          TAG_KEY="${{ vars.EC2_DEPLOY_TAG_KEY || 'App' }}"
+          TAG_VAL="${{ vars.EC2_DEPLOY_TAG_VALUE || 'carepulse-backend' }}"
+          SUBDIR=$([ -d "backend" ] && echo "." || echo "Cloude/carepulse")
+
+          CMD_ID=$(aws ssm send-command \
+            --document-name "AWS-RunShellScript" \
+            --targets "Key=tag:${TAG_KEY},Values=${TAG_VAL}" \
+            --parameters commands="[
+              'set -euo pipefail',
+              'mkdir -p /opt/carepulse',
+              'rm -rf /tmp/carepulse-deploy',
+              'git clone --depth 1 --branch master https://github.com/${GITHUB_REPOSITORY}.git /tmp/carepulse-deploy',
+              'cp -r /tmp/carepulse-deploy/${SUBDIR}/backend/. /opt/carepulse/backend/',
+              'cp -r /tmp/carepulse-deploy/${SUBDIR}/database/. /opt/carepulse/database/',
+              'cp -r /tmp/carepulse-deploy/${SUBDIR}/deployment/. /opt/carepulse/deployment/',
+              'rm -rf /tmp/carepulse-deploy',
+              'chmod +x /opt/carepulse/deployment/scripts/*.sh',
+              '/opt/carepulse/deployment/scripts/install_dependencies.sh',
+              '/opt/carepulse/deployment/scripts/start_server.sh',
+              '/opt/carepulse/deployment/scripts/validate_service.sh'
+            ]" \
+            --query "Command.CommandId" --output text)
+
+          echo "Dispatched SSM Command: ${CMD_ID}"
+          sleep 10
+          aws ssm list-command-invocations --command-id "${CMD_ID}" --details --output table
+
+      - name: Verify ALB / Backend Health Endpoint
+        if: ${{ secrets.BACKEND_HEALTH_URL != '' || vars.BACKEND_HEALTH_URL != '' }}
+        run: |
+          HEALTH_URL="${{ secrets.BACKEND_HEALTH_URL || vars.BACKEND_HEALTH_URL }}"
+          for i in $(seq 1 10); do
+            if curl -fsS "${HEALTH_URL}" | grep -q '"healthy"'; then
+              echo "Health check succeeded: ${HEALTH_URL}"
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "::error::Health check failed for ${HEALTH_URL}"
+          exit 1
+
+      - name: Report deployment status
+        if: always()
+        run: |
+          echo "### CarePulse Backend Deployment" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **Region**: \`${AWS_REGION}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **Commit**: \`${GITHUB_SHA}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **Status**: ${{ job.status }}" >> "$GITHUB_STEP_SUMMARY"
