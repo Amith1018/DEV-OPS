@@ -101,7 +101,9 @@ def _verify_in_dynamodb(email: str, purpose: str, otp: str) -> tuple[bool, int, 
 
 
 def lambda_handler(event, context):
-    is_http = isinstance(event, dict) and "requestContext" in event
+    is_http = isinstance(event, dict) and any(
+        key in event for key in ("requestContext", "httpMethod", "rawPath", "headers")
+    )
     payload = _parse_event(event)
 
     action = str(payload.get("action", "generate")).strip().lower()

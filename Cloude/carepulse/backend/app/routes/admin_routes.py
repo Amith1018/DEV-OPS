@@ -1,3 +1,4 @@
+import logging
 from datetime import date, datetime
 from flask import Blueprint, request, jsonify
 from app import db
@@ -9,11 +10,12 @@ from app.models.sms_log import SMSLog
 from app.models.notification import Notification
 from app.services.sns_service import send_sms
 from app.services.email_service import send_appointment_status_email
-from app.services.lambda_service import invoke_email_lambda, publish_appointment_event
+from app.services.lambda_service import dispatch_email, publish_appointment_event
 from app.services.notification_service import create_user_notification
 from app.utils.validators import parse_positive_int
 
 admin_bp = Blueprint('admin', __name__)
+logger = logging.getLogger(__name__)
 
 
 @admin_bp.route('/dashboard', methods=['GET'])
@@ -176,89 +178,104 @@ def update_appointment_status(appointment_id):
         return jsonify({'success': False, 'message': f'Failed to update status: {str(e)}'}), 500
 
     sms_result = None
-    doc_title = apt.doctor.doctor_name if apt.doctor.doctor_name.startswith("Dr.") else f"Dr. {apt.doctor.doctor_name}"
+    email_res = None
+    doc_name = apt.doctor.doctor_name if apt.doctor else "Specialist Doctor"
+    doc_title = doc_name if doc_name.startswith("Dr.") else f"Dr. {doc_name}"
 
-    # Trigger SMS when Admin Confirms or Cancels
-    if new_status == 'confirmed' and previous_status != 'confirmed':
-        sms_msg = (
-            f"Hello {apt.patient.full_name}, your appointment {apt.appointment_code} "
-            f"with {doc_title} on {apt.appointment_date.strftime('%d-%b-%Y')} "
-            f"at {apt.appointment_time} has been CONFIRMED. Please arrive 15 minutes before your slot."
-        )
-        sms_result = send_sms(
-            mobile=apt.patient.mobile,
-            message=sms_msg,
-            user_id=apt.user_id,
-            appointment_id=apt.id
-        )
-        invoke_email_lambda(
-            "appointment_status",
-            {
-                "to_email": apt.patient.email,
-                "patient_name": apt.patient.full_name,
-                "appointment_code": apt.appointment_code,
-                "doctor_name": doc_title,
-                "department": apt.doctor.specialization if apt.doctor else "General",
-                "appointment_date": apt.appointment_date.strftime("%d-%b-%Y"),
-                "appointment_time": apt.appointment_time,
-                "status": apt.status,
-                "idempotency_key": f"apt-status-{apt.appointment_code}-confirmed",
-            },
-        ) or send_appointment_status_email(user=apt.patient, appointment=apt, previous_status=previous_status)
-        create_user_notification(
-            user_id=apt.user_id,
-            title="Appointment Confirmed",
-            message=f"Your appointment {apt.appointment_code} with {doc_title} on {apt.appointment_date.strftime('%d-%b-%Y')} at {apt.appointment_time} has been CONFIRMED.",
-            notification_type='status_update',
-            appointment_id=apt.id
-        )
-        publish_appointment_event(
-            "appointment.confirmed",
-            {"appointment_id": apt.id, "appointment_code": apt.appointment_code, "user_id": apt.user_id},
-        )
-    elif new_status == 'cancelled' and previous_status != 'cancelled':
-        sms_msg = (
-            f"Hello {apt.patient.full_name}, your appointment {apt.appointment_code} "
-            f"with {doc_title} on {apt.appointment_date.strftime('%d-%b-%Y')} "
-            f"has been CANCELLED by the hospital administration. Please contact support for assistance."
-        )
-        sms_result = send_sms(
-            mobile=apt.patient.mobile,
-            message=sms_msg,
-            user_id=apt.user_id,
-            appointment_id=apt.id
-        )
-        invoke_email_lambda(
-            "appointment_status",
-            {
-                "to_email": apt.patient.email,
-                "patient_name": apt.patient.full_name,
-                "appointment_code": apt.appointment_code,
-                "doctor_name": doc_title,
-                "department": apt.doctor.specialization if apt.doctor else "General",
-                "appointment_date": apt.appointment_date.strftime("%d-%b-%Y"),
-                "appointment_time": apt.appointment_time,
-                "status": apt.status,
-                "idempotency_key": f"apt-status-{apt.appointment_code}-cancelled",
-            },
-        ) or send_appointment_status_email(user=apt.patient, appointment=apt, previous_status=previous_status)
-        create_user_notification(
-            user_id=apt.user_id,
-            title="Appointment Cancelled",
-            message=f"Your appointment {apt.appointment_code} with {doc_title} has been cancelled by hospital administration.",
-            notification_type='status_update',
-            appointment_id=apt.id
-        )
-        publish_appointment_event(
-            "appointment.cancelled",
-            {"appointment_id": apt.id, "appointment_code": apt.appointment_code, "user_id": apt.user_id, "cancelled_by": "admin"},
-        )
+    if new_status != previous_status:
+        # Send status update email for every meaningful status transition (confirmed, cancelled, completed, pending)
+        if apt.patient and apt.patient.email:
+            email_res = dispatch_email(
+                "appointment_status",
+                {
+                    "to_email": apt.patient.email,
+                    "patient_name": apt.patient.full_name,
+                    "appointment_code": apt.appointment_code,
+                    "doctor_name": doc_title,
+                    "department": apt.doctor.specialization if apt.doctor else "General",
+                    "appointment_date": apt.appointment_date.strftime("%d-%b-%Y"),
+                    "appointment_time": apt.appointment_time,
+                    "status": apt.status,
+                    "idempotency_key": f"apt-status-{apt.appointment_code}-{previous_status}-to-{new_status}",
+                },
+                local_sender=lambda: send_appointment_status_email(user=apt.patient, appointment=apt, previous_status=previous_status),
+                async_invoke=True,
+            )
+            if not email_res.get('success'):
+                logger.error(
+                    "Failed to dispatch appointment status email for appointment_code=%s transition=%s->%s status=%s",
+                    apt.appointment_code,
+                    previous_status,
+                    new_status,
+                    email_res.get('status'),
+                )
+
+        if new_status == 'confirmed':
+            sms_msg = (
+                f"Hello {apt.patient.full_name}, your appointment {apt.appointment_code} "
+                f"with {doc_title} on {apt.appointment_date.strftime('%d-%b-%Y')} "
+                f"at {apt.appointment_time} has been CONFIRMED. Please arrive 15 minutes before your slot."
+            )
+            sms_result = send_sms(
+                mobile=apt.patient.mobile,
+                message=sms_msg,
+                user_id=apt.user_id,
+                appointment_id=apt.id
+            )
+            create_user_notification(
+                user_id=apt.user_id,
+                title="Appointment Confirmed",
+                message=f"Your appointment {apt.appointment_code} with {doc_title} on {apt.appointment_date.strftime('%d-%b-%Y')} at {apt.appointment_time} has been CONFIRMED.",
+                notification_type='status_update',
+                appointment_id=apt.id
+            )
+            publish_appointment_event(
+                "appointment.confirmed",
+                {"appointment_id": apt.id, "appointment_code": apt.appointment_code, "user_id": apt.user_id},
+            )
+        elif new_status == 'cancelled':
+            sms_msg = (
+                f"Hello {apt.patient.full_name}, your appointment {apt.appointment_code} "
+                f"with {doc_title} on {apt.appointment_date.strftime('%d-%b-%Y')} "
+                f"has been CANCELLED by the hospital administration. Please contact support for assistance."
+            )
+            sms_result = send_sms(
+                mobile=apt.patient.mobile,
+                message=sms_msg,
+                user_id=apt.user_id,
+                appointment_id=apt.id
+            )
+            create_user_notification(
+                user_id=apt.user_id,
+                title="Appointment Cancelled",
+                message=f"Your appointment {apt.appointment_code} with {doc_title} has been cancelled by hospital administration.",
+                notification_type='status_update',
+                appointment_id=apt.id
+            )
+            publish_appointment_event(
+                "appointment.cancelled",
+                {"appointment_id": apt.id, "appointment_code": apt.appointment_code, "user_id": apt.user_id, "cancelled_by": "admin"},
+            )
+        else:
+            create_user_notification(
+                user_id=apt.user_id,
+                title=f"Appointment {new_status.capitalize()}",
+                message=f"Your appointment {apt.appointment_code} with {doc_title} status has been updated to {new_status.upper()}.",
+                notification_type='status_update',
+                appointment_id=apt.id
+            )
+            if new_status == 'completed':
+                publish_appointment_event(
+                    "appointment.completed",
+                    {"appointment_id": apt.id, "appointment_code": apt.appointment_code, "user_id": apt.user_id},
+                )
 
     return jsonify({
         'success': True,
         'message': f"Appointment status updated to '{new_status}'.",
         'appointment': apt.to_dict(),
-        'sms_sent': sms_result.get('success') if sms_result else False
+        'sms_sent': sms_result.get('success') if sms_result else False,
+        'email_status': email_res.get('status') if email_res else None,
     }), 200
 
 

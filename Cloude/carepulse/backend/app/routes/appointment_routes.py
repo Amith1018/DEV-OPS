@@ -1,3 +1,4 @@
+import logging
 import random
 from datetime import datetime, date
 from flask import Blueprint, request, jsonify
@@ -9,10 +10,11 @@ from app.models.appointment import Appointment
 from app.models.notification import Notification
 from app.services.sns_service import send_sms
 from app.services.email_service import send_appointment_confirmation, send_appointment_status_email
-from app.services.lambda_service import invoke_email_lambda, publish_appointment_event
+from app.services.lambda_service import dispatch_email, publish_appointment_event
 from app.services.notification_service import create_admin_notification
 
 appointment_bp = Blueprint('appointments', __name__)
+logger = logging.getLogger(__name__)
 
 def generate_appointment_code():
     today_str = datetime.utcnow().strftime('%Y%m%d')
@@ -104,8 +106,8 @@ def book_appointment():
         appointment_id=new_appointment.id
     )
 
-    # Send confirmation email (via Email Lambda if enabled, else SMTP)
-    email_res = invoke_email_lambda(
+    # Send confirmation email asynchronously via Email Lambda (or local dev fallback outside production)
+    email_res = dispatch_email(
         "appointment_confirmation",
         {
             "to_email": user.email,
@@ -118,7 +120,12 @@ def book_appointment():
             "status": new_appointment.status,
             "idempotency_key": f"apt-confirm-{new_appointment.appointment_code}",
         },
-    ) or send_appointment_confirmation(user=user, appointment=new_appointment)
+        local_sender=lambda: send_appointment_confirmation(user=user, appointment=new_appointment),
+        async_invoke=True,
+    )
+    email_status = email_res.get('status', 'failed')
+    if not email_res.get('success'):
+        logger.error("Failed to dispatch confirmation email for appointment_code=%s status=%s", new_appointment.appointment_code, email_status)
 
     # Automatically create real-time Admin Notification
     create_admin_notification(
@@ -141,12 +148,19 @@ def book_appointment():
         },
     )
 
+    if email_status == 'queued':
+        response_message = 'Appointment booked successfully! Confirmation email has been queued for delivery and SMS has been processed.'
+    elif email_res.get('success'):
+        response_message = 'Appointment booked successfully! Confirmation email and SMS have been dispatched.'
+    else:
+        response_message = 'Appointment booked successfully, though confirmation email delivery could not be queued.'
+
     return jsonify({
         'success': True,
-        'message': 'Appointment booked successfully! Confirmation email and SMS have been dispatched.',
+        'message': response_message,
         'appointment': new_appointment.to_dict(),
         'sms_status': sms_res.get('delivery_status'),
-        'email_status': email_res.get('status'),
+        'email_status': email_status,
         'sms_info': 'SMS notification processed.'
     }), 201
 
@@ -202,6 +216,7 @@ def cancel_appointment(appointment_id):
     if apt.status == 'cancelled':
         return jsonify({'success': False, 'message': 'Appointment is already cancelled.'}), 400
 
+    previous_status = apt.status
     apt.status = 'cancelled'
     try:
         db.session.commit()
@@ -209,7 +224,8 @@ def cancel_appointment(appointment_id):
         db.session.rollback()
         return jsonify({'success': False, 'message': f'Failed to cancel appointment: {str(e)}'}), 500
 
-    doc_title = apt.doctor.doctor_name if apt.doctor.doctor_name.startswith("Dr.") else f"Dr. {apt.doctor.doctor_name}"
+    doc_name = apt.doctor.doctor_name if apt.doctor else "Specialist Doctor"
+    doc_title = doc_name if doc_name.startswith("Dr.") else f"Dr. {doc_name}"
     # Cancellation SMS
     sms_message = (
         f"Hello {apt.patient.full_name}, your appointment {apt.appointment_code} "
@@ -223,8 +239,8 @@ def cancel_appointment(appointment_id):
         appointment_id=apt.id
     )
 
-    # Cancellation Email
-    invoke_email_lambda(
+    # Cancellation Email asynchronously via Email Lambda
+    email_res = dispatch_email(
         "appointment_status",
         {
             "to_email": apt.patient.email,
@@ -237,7 +253,12 @@ def cancel_appointment(appointment_id):
             "status": apt.status,
             "idempotency_key": f"apt-cancel-{apt.appointment_code}",
         },
-    ) or send_appointment_status_email(user=apt.patient, appointment=apt, previous_status='confirmed')
+        local_sender=lambda: send_appointment_status_email(user=apt.patient, appointment=apt, previous_status=previous_status),
+        async_invoke=True,
+    )
+    email_status = email_res.get('status', 'failed')
+    if not email_res.get('success'):
+        logger.error("Failed to dispatch cancellation email for appointment_code=%s status=%s", apt.appointment_code, email_status)
 
     # Automatically notify Admin of cancellation
     create_admin_notification(
@@ -260,7 +281,8 @@ def cancel_appointment(appointment_id):
 
     return jsonify({
         'success': True,
-        'message': 'Appointment cancelled successfully.',
+        'message': 'Appointment cancelled successfully.' if email_res.get('success') else 'Appointment cancelled successfully, though cancellation email could not be queued.',
+        'email_status': email_status,
         'appointment': apt.to_dict()
     }), 200
 

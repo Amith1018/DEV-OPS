@@ -24,6 +24,7 @@ SUPPORTED_EVENTS = {
     "appointment.booked",
     "appointment.confirmed",
     "appointment.cancelled",
+    "appointment.completed",
 }
 
 

@@ -8,7 +8,8 @@ class SensitiveDataFilter(logging.Filter):
     """Redact potential secrets, passwords, JWTs, and OTP codes from log records."""
 
     _patterns = [
-        (re.compile(r'(password|passwd|secret|token|authorization|otp)["\']?\s*[:=]\s*["\']?([^\s"\',}]+)', re.IGNORECASE), r"\1=***REDACTED***"),
+        (re.compile(r'(password|passwd|secret|token|authorization|otp|mail_password|reset_link)["\']?\s*[:=]\s*["\']?([^\s"\',}]+)', re.IGNORECASE), r"\1=***REDACTED***"),
+        (re.compile(r"([?&]token=)[^&\s\"']+", re.IGNORECASE), r"\1***REDACTED***"),
         (re.compile(r"Bearer\s+[A-Za-z0-9\-_\.]+", re.IGNORECASE), "Bearer ***REDACTED***"),
     ]
 
