@@ -1,0 +1,26 @@
+[Unit]
+Description=CarePulse Hospital Appointment System Gunicorn WSGI Service
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=notify
+User=ubuntu
+Group=www-data
+WorkingDirectory=/opt/carepulse/backend
+EnvironmentFile=/etc/carepulse/backend.env
+Environment="FLASK_ENV=production"
+Environment="PATH=/opt/carepulse/backend/venv/bin:/usr/local/bin:/usr/bin:/bin"
+ExecStart=/opt/carepulse/backend/venv/bin/gunicorn --config /opt/carepulse/backend/gunicorn.conf.py run:app
+ExecReload=/bin/kill -s HUP $MAINPID
+Restart=always
+RestartSec=5
+KillMode=mixed
+TimeoutStopSec=30
+PrivateTmp=true
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=carepulse-gunicorn
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,35 @@
+version: 0.0
+os: linux
+
+files:
+  - source: /backend
+    destination: /opt/carepulse/backend
+  - source: /database
+    destination: /opt/carepulse/database
+  - source: /deployment
+    destination: /opt/carepulse/deployment
+
+permissions:
+  - object: /opt/carepulse/deployment/scripts
+    pattern: "*.sh"
+    owner: ubuntu
+    group: ubuntu
+    mode: 755
+
+hooks:
+  ApplicationStop:
+    - location: deployment/scripts/stop_server.sh
+      timeout: 60
+      runas: root
+  AfterInstall:
+    - location: deployment/scripts/install_dependencies.sh
+      timeout: 300
+      runas: root
+  ApplicationStart:
+    - location: deployment/scripts/start_server.sh
+      timeout: 120
+      runas: root
+  ValidateService:
+    - location: deployment/scripts/validate_service.sh
+      timeout: 60
+      runas: root
