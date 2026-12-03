@@ -1,0 +1,57 @@
+name: MediCloud Backend CI/CD (Test & EC2 Deploy)
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - 'medicloud/backend/**'
+      - 'medicloud/lambda/**'
+      - 'medicloud/deployment/**'
+      - '.github/workflows/backend.yml'
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: medicloud/backend
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install backend dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Run pytest suite
+        run: pytest tests -v
+
+  deploy:
+    needs: test
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ap-south-1
+
+      - name: Trigger CodeDeploy revision to EC2 Auto Scaling Group
+        run: |
+          aws deploy push \
+            --application-name ${{ secrets.CODEDEPLOY_APP_NAME }} \
+            --s3-location s3://${{ secrets.CODEDEPLOY_BUCKET }}/medicloud-backend-${{ github.sha }}.zip \
+            --source medicloud
+          aws deploy create-deployment \
+            --application-name ${{ secrets.CODEDEPLOY_APP_NAME }} \
+            --deployment-group-name ${{ secrets.CODEDEPLOY_GROUP_NAME }} \
+            --s3-location bucket=${{ secrets.CODEDEPLOY_BUCKET }},key=medicloud-backend-${{ github.sha }}.zip,bundleType=zip

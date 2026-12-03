@@ -1,0 +1,31 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+env/
+venv/
+.venv/
+ENV/
+.pytest_cache/
+instance/
+*.db
+*.sqlite3
+
+# Environment variables
+.env
+.env.local
+.env.production.local
+
+# Node / Vite
+node_modules/
+frontend/dist/
+frontend/.vite/
+npm-debug.log*
+
+# Logs & OS
+logs/
+*.log
+.DS_Store
+Thumbs.db

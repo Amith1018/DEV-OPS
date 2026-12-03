@@ -1,0 +1,50 @@
+{
+  "ec2_backend_iam_policy": {
+    "Version": "2012-10-17",
+    "Statement": [
+      {
+        "Sid": "InvokeMediCloudLambdas",
+        "Effect": "Allow",
+        "Action": [
+          "lambda:InvokeFunction"
+        ],
+        "Resource": [
+          "arn:aws:lambda:ap-south-1:<ACCOUNT_ID>:function:carepulse-email-notification",
+          "arn:aws:lambda:ap-south-1:<ACCOUNT_ID>:function:carepulse-otp",
+          "arn:aws:lambda:ap-south-1:<ACCOUNT_ID>:function:carepulse-event-notification"
+        ]
+      },
+      {
+        "Sid": "PublishOperationalEventsToEventBridge",
+        "Effect": "Allow",
+        "Action": [
+          "events:PutEvents"
+        ],
+        "Resource": "arn:aws:events:ap-south-1:<ACCOUNT_ID>:event-bus/default"
+      }
+    ]
+  },
+  "email_lambda_execution_iam_policy": {
+    "Version": "2012-10-17",
+    "Statement": [
+      {
+        "Sid": "ReadSmtpSecretFromSecretsManager",
+        "Effect": "Allow",
+        "Action": [
+          "secretsmanager:GetSecretValue"
+        ],
+        "Resource": "arn:aws:secretsmanager:ap-south-1:<ACCOUNT_ID>:secret:<MAIL_SECRET_NAME>*"
+      },
+      {
+        "Sid": "CloudWatchLogging",
+        "Effect": "Allow",
+        "Action": [
+          "logs:CreateLogGroup",
+          "logs:CreateLogStream",
+          "logs:PutLogEvents"
+        ],
+        "Resource": "arn:aws:logs:ap-south-1:<ACCOUNT_ID>:log-group:/aws/lambda/carepulse-email-notification:*"
+      }
+    ]
+  }
+}
